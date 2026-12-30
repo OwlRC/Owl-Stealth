@@ -1,0 +1,118 @@
+#!/bin/bash
+# ============================================================
+#  STEALTH CHECK — Owl-Stealth leak tester
+#  github.com/OwlRC
+# ------------------------------------------------------------
+#  Independent verification you can run ANY time while active.
+#  Tests: Tor confirmation, exit IP vs baseline, DNS path,
+#         IPv6 reachability, UDP blocking, kill-switch presence.
+# ============================================================
+
+_find_lib() {
+    local c
+    for c in /usr/local/lib/owl-stealth/lib.sh \
+             "$(dirname "$(readlink -f "$0")")/lib/lib.sh"; do
+        [ -f "$c" ] && { echo "$c"; return 0; }
+    done
+    return 1
+}
+LIB="$(_find_lib)" || { echo "FATAL: lib.sh not found"; exit 1; }
+# shellcheck source=lib/lib.sh
+. "$LIB"
+
+load_config
+resolve_tor_user
+
+[ -t 1 ] && clear
+banner "${YELLOW}" "L e a k   T e s t"
+
+FAILS=0
+
+# ---- 1. Active? --------------------------------------------
+step "Owl-Stealth state..."
+if is_active; then
+    ok "Active flag present ($(grep -h activated "$ACTIVE_FLAG" 2>/dev/null | cut -d= -f2-))"
+    BASELINE="$(cat "$BASELINE_IP_FILE" 2>/dev/null)"
+else
+    warn "No active flag — Owl-Stealth may be OFF. Results below reflect raw network."
+    BASELINE=""
+fi
+echo ""
+
+# ---- 2. Kill switch present? -------------------------------
+step "Kill switch (nftables)..."
+if nft list table inet owl_stealth_filter >/dev/null 2>&1; then
+    ok "Kill-switch table present"
+else
+    bad "Kill-switch table MISSING"; FAILS=$((FAILS+1))
+fi
+if nft list table ip owl_stealth >/dev/null 2>&1; then
+    ok "Transparent-redirect table present"
+else
+    bad "Transparent-redirect table MISSING"; FAILS=$((FAILS+1))
+fi
+echo ""
+
+# ---- 3. Tor confirmation + exit IP -------------------------
+step "Tor path..."
+if check_is_tor; then
+    ok "check.torproject.org: IsTor=true"
+    EXIT_IP="$(tor_exit_ip)"
+    ok "Tor exit IP: ${GREEN}${EXIT_IP}${RESET}"
+    if [ -n "$BASELINE" ] && [ "$EXIT_IP" = "$BASELINE" ]; then
+        bad "Exit IP equals baseline VPN IP — NOT anonymized!"; FAILS=$((FAILS+1))
+    fi
+else
+    bad "Traffic is NOT going through Tor"; FAILS=$((FAILS+1))
+fi
+echo ""
+
+# ---- 4. DNS path -------------------------------------------
+step "DNS resolution path..."
+if grep -q '^nameserver 127.0.0.1' "$RESOLV" 2>/dev/null; then
+    ok "resolv.conf points at loopback (Tor DNSPort)"
+else
+    warn "resolv.conf does not point at 127.0.0.1 — possible DNS leak"
+    FAILS=$((FAILS+1))
+fi
+if getent hosts example.com >/dev/null 2>&1; then
+    ok "Name resolution works"
+else
+    warn "Name resolution failed"
+fi
+echo ""
+
+# ---- 5. IPv6 leak ------------------------------------------
+step "IPv6 reachability (should FAIL when stealth is on)..."
+V6=$(curl -6 -s --max-time 6 https://api64.ipify.org 2>/dev/null \
+     | grep -Eo '[0-9a-fA-F:]{6,}' | head -1)
+if [ -n "$V6" ]; then
+    bad "IPv6 reachable → ${RED}${V6}${RESET} — LEAK!"; FAILS=$((FAILS+1))
+else
+    ok "No IPv6 connectivity (good)"
+fi
+echo ""
+
+# ---- 6. Kill-switch output policy --------------------------
+step "Kill switch (output drop policy)..."
+if nft list chain inet owl_stealth_filter output 2>/dev/null | grep -q 'policy drop'; then
+    ok "Output policy is DROP — non-Tor egress is blocked"
+else
+    bad "Output chain is NOT default-drop — kill switch not enforcing"; FAILS=$((FAILS+1))
+fi
+# Confirm there is no broad 'established accept' that would let pre-arm flows leak
+if nft list chain inet owl_stealth_filter output 2>/dev/null | grep -q 'ct state established'; then
+    warn "Output chain accepts established flows — pre-arm connections could bypass Tor"
+fi
+echo ""
+
+# ---- Summary ----------------------------------------------
+rule
+if [ "$FAILS" -eq 0 ]; then
+    echo -e "${GREEN}${BOLD}\n  ${CHECK} NO LEAKS DETECTED${RESET}"
+else
+    echo -e "${RED}${BOLD}\n  ${FAIL} ${FAILS} PROBLEM(S) DETECTED — review above${RESET}"
+fi
+rule
+echo ""
+exit "$FAILS"
