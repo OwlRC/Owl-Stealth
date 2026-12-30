@@ -1,0 +1,145 @@
+#!/bin/bash
+# ============================================================
+#  STEALTH OFF — Owl-Stealth (teardown + restore)
+#  github.com/OwlRC
+# ============================================================
+
+_find_lib() {
+    local c
+    for c in /usr/local/lib/owl-stealth/lib.sh \
+             "$(dirname "$(readlink -f "$0")")/lib/lib.sh"; do
+        [ -f "$c" ] && { echo "$c"; return 0; }
+    done
+    return 1
+}
+LIB="$(_find_lib)" || { echo "FATAL: lib.sh not found"; exit 1; }
+# shellcheck source=lib/lib.sh
+. "$LIB"
+
+load_config
+resolve_tor_user
+
+for a in "$@"; do
+    case "$a" in
+        --dry-run) DRY_RUN=1 ;;
+        -h|--help) echo "Usage: stealthoff [--dry-run]"; exit 0 ;;
+        *) echo "Unknown option: $a"; exit 1 ;;
+    esac
+done
+
+[ -t 1 ] && clear
+banner "${RED}" "S i l e n t   A t t a c k"
+[ "$DRY_RUN" = "1" ] && dim "  (dry-run: no changes will be made)\n"
+
+require_root
+ensure_state_dir
+
+ERRORS=0
+
+# ============================================================
+# 1. Remove kill switch + transparent redirect FIRST
+#    (so verification traffic can leave normally afterwards)
+# ============================================================
+step "Removing kill switch + transparent redirect..."
+flush_nft
+if [ "$DRY_RUN" = "1" ] || ! nft list table ip owl_stealth >/dev/null 2>&1; then
+    ok "nftables Owl-Stealth tables removed"
+else
+    bad "Owl-Stealth nft tables still present"; ERRORS=$((ERRORS+1))
+fi
+echo ""
+
+# ============================================================
+# 2. Restore DNS and IPv6
+# ============================================================
+step "Restoring DNS and IPv6..."
+restore_resolv; ok "resolv.conf restored"
+restore_ipv6;  ok "IPv6 setting restored"
+echo ""
+
+# ============================================================
+# 3. Revert Tor config and stop the service
+# ============================================================
+step "Reverting Tor transparent config..."
+restore_torrc
+ok "Owl-Stealth torrc block removed"
+step "Stopping Tor service..."
+stop_tor
+sleep 2
+if [ "$DRY_RUN" = "1" ] || ! tor_running; then
+    ok "Tor service stopped"
+else
+    bad "Tor still running"; ERRORS=$((ERRORS+1))
+fi
+if [ "$DRY_RUN" = "1" ] || ! ss -tlnp 2>/dev/null | grep -qE "127\.0\.0\.1:${TOR_TRANS_PORT}([^0-9]|$)"; then
+    ok "Transparent port ${TOR_TRANS_PORT} closed"
+else
+    bad "Port ${TOR_TRANS_PORT} still open"; ERRORS=$((ERRORS+1))
+fi
+echo ""
+
+# ============================================================
+# 4. Confirm we are back to the VPN-only exit IP
+# ============================================================
+CURRENT_IP=""
+if [ "$DRY_RUN" != "1" ]; then
+    step "Confirming traffic no longer routes through Tor..."
+    sleep 1
+    CURRENT_IP="$(pub_ip_direct)"
+    if check_is_tor; then
+        bad "check.torproject.org still reports IsTor=true — Tor still routing"
+        ERRORS=$((ERRORS+1))
+    else
+        ok "Not routing through Tor"
+        ok "Current exit IP: ${GREEN}${CURRENT_IP:-unknown}${RESET}  ← VPN only"
+    fi
+    echo ""
+fi
+
+# ============================================================
+# 5. Restore timezone (if it was managed)
+# ============================================================
+if [ -f "$TZ_BACKUP" ] || [ "$MANAGE_TIMEZONE" = "1" ]; then
+    step "Restoring original timezone..."
+    restore_tz
+    ok "Timezone restored to: ${GREEN}$(timedatectl show --property=Timezone --value 2>/dev/null)${RESET}"
+    echo ""
+fi
+
+# ============================================================
+# 6. OPTIONAL: clear history (OFF by default)
+# ============================================================
+if [ "$CLEAR_HISTORY" = "1" ]; then
+    step "Clearing shell history (CLEAR_HISTORY=1)..."
+    if [ "$DRY_RUN" != "1" ]; then
+        : > "${HOME}/.bash_history" 2>/dev/null || true
+        : > "${HOME}/.zsh_history"  2>/dev/null || true
+        history -c 2>/dev/null || true
+    fi
+    warn "History cleared. NOTE: authorized engagements usually need these logs."
+    echo ""
+fi
+
+# ---- clear active flag -------------------------------------
+[ "$DRY_RUN" = "1" ] || rm -f "$ACTIVE_FLAG" "$BASELINE_IP_FILE"
+
+# ============================================================
+# Summary
+# ============================================================
+rule
+if [ "$DRY_RUN" = "1" ]; then
+    echo -e "${YELLOW}${BOLD}\n  DRY-RUN COMPLETE — no changes were made${RESET}"; rule; echo ""; exit 0
+fi
+if [ "$ERRORS" -eq 0 ]; then
+    echo -e "${RED}${BOLD}\n  🔴 OWL-STEALTH NOT ACTIVE${RESET}"
+    echo -e "  ${CHECK} Kill switch     → ${GREEN}Removed${RESET}"
+    echo -e "  ${CHECK} Transparent Tor → ${GREEN}Removed${RESET}"
+    echo -e "  ${CHECK} Tor service     → ${GREEN}Stopped${RESET}"
+    echo -e "  ${CHECK} IPv6            → ${GREEN}Restored${RESET}"
+    echo -e "  ${CHECK} DNS / resolv    → ${GREEN}Restored${RESET}"
+    echo -e "  ${CHECK} Exit IP         → ${GREEN}${CURRENT_IP:-unknown} (VPN only)${RESET}"
+else
+    echo -e "${RED}${BOLD}\n  ${FAIL} DISABLED WITH ${ERRORS} ERROR(S) — CHECK ABOVE${RESET}"
+fi
+rule
+echo ""
