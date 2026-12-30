@@ -1,0 +1,253 @@
+#!/bin/bash
+# ============================================================
+#  STEALTH ON — Owl-Stealth (enforcer)
+#  github.com/OwlRC
+# ------------------------------------------------------------
+#  Enforces: transparent Tor routing + nftables kill switch
+#            + IPv6 off + DNS through Tor. Not a status checker.
+# ============================================================
+
+# ---- locate & source the library ---------------------------
+_find_lib() {
+    local c
+    for c in /usr/local/lib/owl-stealth/lib.sh \
+             "$(dirname "$(readlink -f "$0")")/lib/lib.sh"; do
+        [ -f "$c" ] && { echo "$c"; return 0; }
+    done
+    return 1
+}
+LIB="$(_find_lib)" || { echo "FATAL: lib.sh not found"; exit 1; }
+# shellcheck source=lib/lib.sh
+. "$LIB"
+
+load_config
+resolve_tor_user
+
+# ---- args --------------------------------------------------
+ASSUME_YES=0
+for a in "$@"; do
+    case "$a" in
+        --dry-run) DRY_RUN=1 ;;
+        -y|--yes)  ASSUME_YES=1 ;;
+        -h|--help)
+            cat <<EOF
+Usage: stealthon [--dry-run] [--yes]
+  --dry-run   Show every change without applying anything.
+  --yes       Do not pause for the VPN confirmation prompt.
+EOF
+            exit 0 ;;
+        *) echo "Unknown option: $a"; exit 1 ;;
+    esac
+done
+
+[ -t 1 ] && clear
+banner "${GREEN}" "S i l e n t   A t t a c k"
+[ "$DRY_RUN" = "1" ] && dim "  (dry-run: no changes will be made)\n"
+
+require_root
+ensure_state_dir
+
+# ---- preflight: required tooling ---------------------------
+step "Pre-flight checks..."
+if ! need_cmd tor curl nft ss systemctl; then
+    die "Install the missing packages first (see README / install.sh)."
+fi
+ok "Required tools present"
+if ! command -v proxychains4 >/dev/null 2>&1; then
+    warn "proxychains4 not found (optional — torsocks/transparent routing still work)"
+fi
+if ! command -v conntrack >/dev/null 2>&1; then
+    warn "conntrack not found — connections open BEFORE arming may keep using the"
+    warn "old path until they close. Install 'conntrack' so they are flushed."
+fi
+
+if is_active; then
+    die "Owl-Stealth is already ACTIVE. Run 'stealthoff' first."
+fi
+echo ""
+
+# ---- rollback helper for a failed enable -------------------
+enable_rollback() {
+    warn "Rolling back partial changes..."
+    flush_nft
+    restore_resolv
+    restore_ipv6
+    restore_torrc
+    restore_tz
+    [ "$DRY_RUN" = "1" ] || systemctl stop tor >/dev/null 2>&1 || true
+    [ "$DRY_RUN" = "1" ] || rm -f "$ACTIVE_FLAG" "$BASELINE_IP_FILE"
+}
+
+# ============================================================
+# 1. VPN VERIFICATION  (must happen BEFORE the kill switch)
+# ============================================================
+step "Verifying VPN / baseline exit IP..."
+BASELINE_IP="$(pub_ip_direct)"
+if [ -z "$BASELINE_IP" ]; then
+    if [ "$DRY_RUN" = "1" ]; then
+        BASELINE_IP="0.0.0.0"
+        warn "No exit IP reachable (dry-run) — using placeholder ${BASELINE_IP}"
+    else
+        die "No internet / could not determine exit IP. Connect first."
+    fi
+fi
+ok "Current exit IP (pre-Tor): ${GREEN}${BASELINE_IP}${RESET}"
+
+if [ "$HOST_VPN_MODE" = "0" ]; then
+    # VPN should be an interface on THIS machine.
+    if ip -o link show 2>/dev/null | awk -F': ' '{print $2}' \
+         | grep -Eq "$VPN_IFACE_REGEX"; then
+        ok "VPN tunnel interface detected on this machine"
+    else
+        enable_rollback 2>/dev/null
+        die "HOST_VPN_MODE=0 but no VPN interface (${VPN_IFACE_REGEX}) is up."
+    fi
+else
+    warn "HOST_VPN_MODE=1: VPN runs on the host; this VM cannot verify the"
+    warn "tunnel directly. Make sure the VPN is connected on the host AND"
+    warn "its kill switch is ON (that is your only VPN-drop protection)."
+    if [ -z "$KNOWN_REAL_IP" ] && [ -z "$EXPECTED_NOT_COUNTRY" ]; then
+        warn "${RED}VPN-down detection is DISABLED${RESET} — set KNOWN_REAL_IP and/or"
+        warn "EXPECTED_NOT_COUNTRY in the config so arming is refused when the VPN is off."
+    fi
+fi
+
+# Hard honesty checks.
+if [ -n "$KNOWN_REAL_IP" ] && [ "$BASELINE_IP" = "$KNOWN_REAL_IP" ]; then
+    die "Exit IP equals your KNOWN_REAL_IP — the VPN is DOWN. Refusing to continue."
+fi
+if [ -n "$EXPECTED_NOT_COUNTRY" ]; then
+    CC="$(ip_country "$BASELINE_IP")"
+    if [ "$CC" = "$EXPECTED_NOT_COUNTRY" ]; then
+        die "Exit IP geolocates to ${CC} (your EXPECTED_NOT_COUNTRY) — VPN likely down."
+    fi
+    [ -n "$CC" ] && ok "Baseline country: ${CC} (not ${EXPECTED_NOT_COUNTRY})"
+fi
+
+echo "$BASELINE_IP" > "$BASELINE_IP_FILE" 2>/dev/null || true
+
+if [ "$ASSUME_YES" != "1" ] && [ "$DRY_RUN" != "1" ]; then
+    echo ""
+    echo -ne "  ${YELLOW}Confirm the VPN is connected on the host and press ENTER to arm, Ctrl-C to abort...${RESET}"
+    read -r _
+fi
+echo ""
+
+# ============================================================
+# 2. OPTIONAL: timezone
+# ============================================================
+if [ "$MANAGE_TIMEZONE" = "1" ]; then
+    step "Setting timezone to ${TIMEZONE_ANON}..."
+    save_and_set_tz
+    ok "Timezone set (original saved for restore)"
+    echo ""
+fi
+
+# ============================================================
+# 3. TOR CONFIG (transparent + DNS ports) + start
+# ============================================================
+step "Configuring Tor for transparent routing..."
+install_torrc_block
+if [ "$DRY_RUN" != "1" ] && ! verify_tor_config; then
+    bad "tor --verify-config rejected the new torrc"
+    enable_rollback
+    die "Tor config invalid; nothing left active."
+fi
+ok "torrc updated (TransPort ${TOR_TRANS_PORT}, DNSPort ${TOR_DNS_PORT})"
+
+step "Starting Tor service..."
+if [ "$DRY_RUN" = "1" ]; then
+    dim "    [dry-run] would restart tor and wait for TransPort"
+else
+    if start_tor; then
+        ok "Tor is running and listening on 127.0.0.1:${TOR_TRANS_PORT}"
+    else
+        bad "Tor did not open the transparent port in time"
+        enable_rollback
+        die "Aborted; nothing left active."
+    fi
+fi
+echo ""
+
+# ============================================================
+# 4. IPv6 OFF
+# ============================================================
+step "Disabling IPv6 (prevents clear-text IPv6 leaks)..."
+if [ "$DISABLE_IPV6" = "1" ]; then
+    disable_ipv6
+    ok "IPv6 disabled (will be restored by stealthoff)"
+else
+    warn "DISABLE_IPV6=0 — the firewall will still DROP IPv6, but enabling"
+    warn "it in config is recommended."
+fi
+echo ""
+
+# ============================================================
+# 5. DNS -> loopback (Tor DNSPort)
+# ============================================================
+step "Pointing system DNS at Tor..."
+set_resolv_loopback
+ok "resolv.conf -> 127.0.0.1 (redirected to Tor DNSPort)"
+echo ""
+
+# ============================================================
+# 6. KILL SWITCH + TRANSPARENT REDIRECT (nftables)
+# ============================================================
+step "Installing kill switch + transparent redirect (nftables)..."
+if apply_nft; then
+    ok "Ruleset validated and applied"
+    ok "All TCP forced through Tor; non-Tor/UDP/IPv6 traffic dropped"
+else
+    bad "Failed to apply nftables ruleset"
+    enable_rollback
+    die "Aborted; nothing left active."
+fi
+echo ""
+
+# ---- mark active -------------------------------------------
+if [ "$DRY_RUN" != "1" ]; then
+    { echo "activated=$(date -u +%FT%TZ)"
+      echo "baseline_ip=${BASELINE_IP}"
+      echo "tor_user=${TOR_USER}"
+    } > "$ACTIVE_FLAG"
+fi
+
+# ============================================================
+# 7. VERIFY (now routed through Tor)
+# ============================================================
+EXIT_IP=""; TOROK=0; DNSOK=0
+if [ "$DRY_RUN" != "1" ]; then
+    step "Verifying anonymity through the live path..."
+    sleep 2
+    if check_is_tor; then TOROK=1; EXIT_IP="$(tor_exit_ip)"; ok "check.torproject.org confirms: IsTor=true"
+    else bad "Tor NOT confirmed — investigate before trusting this session"; fi
+    [ -n "$EXIT_IP" ] && ok "Tor exit IP: ${GREEN}${EXIT_IP}${RESET}"
+    if [ "$EXIT_IP" = "$BASELINE_IP" ] && [ -n "$EXIT_IP" ]; then
+        bad "Exit IP equals baseline — traffic may NOT be going through Tor"
+    fi
+    # DNS: resolve a name and confirm it works through Tor path
+    if getent hosts check.torproject.org >/dev/null 2>&1; then DNSOK=1; ok "DNS resolves via Tor DNSPort"; fi
+    echo ""
+fi
+
+# ============================================================
+# Summary
+# ============================================================
+rule
+if [ "$DRY_RUN" = "1" ]; then
+    echo -e "${YELLOW}${BOLD}\n  DRY-RUN COMPLETE — no changes were made${RESET}"
+    rule; echo ""; exit 0
+fi
+if [ "$TOROK" = "1" ]; then
+    echo -e "${GREEN}${BOLD}\n  ${CHECK} OWL-STEALTH FULLY ACTIVE (ENFORCED)${RESET}"
+    echo -e "  ${BOLD}Baseline :${RESET} ${GREEN}${BASELINE_IP}${RESET}  ← VPN exit (pre-Tor)"
+    echo -e "  ${BOLD}Tor exit :${RESET} ${GREEN}${EXIT_IP}${RESET}  ← seen by destinations"
+    echo -e "  ${BOLD}Route    :${RESET} ${GREEN}All apps → Tor → VPN → Internet${RESET}"
+    echo -e "  ${BOLD}Leaks    :${RESET} ${GREEN}IPv6 off · UDP dropped · DNS via Tor · kill switch armed${RESET}"
+    echo -e "  ${GRAY}Run 'stealthcheck' any time to re-test for leaks.${RESET}"
+else
+    echo -e "${RED}${BOLD}\n  ${FAIL} ACTIVE BUT TOR UNCONFIRMED — do NOT rely on it yet${RESET}"
+    echo -e "  Run 'stealthcheck' to diagnose, or 'stealthoff' to tear down."
+fi
+rule
+echo ""
