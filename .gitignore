@@ -1,0 +1,19 @@
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Logs and temp files
+*.log
+*.tmp
+*.bak
+*~
+
+# Editors
+.idea/
+.vscode/
+
+# Sensitive files
+.env
+*.key
+*.pem
+*.conf.bak
